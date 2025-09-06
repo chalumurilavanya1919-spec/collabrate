@@ -1,0 +1,339 @@
+# Offline SMS Taxi Booking — Frontend + Java Backend
+
+## Overview
+
+This repository contains a simple **web frontend (HTML)** that lets a user create a taxi booking message they can send from their phone as an SMS, **plus two Java backend examples** showing how a server could accept and process incoming SMS bookings:
+
+* `index.html` — frontend with `sms:` link (works offline on a phone) and a web fallback form (for online users).
+* `springboot-sms-webhook` — Spring Boot example controller that receives incoming SMS webhooks (e.g., from Twilio, Nexmo) and creates a booking.
+* `gsm-modem-receiver` — Desktop/server Java example using SMSLib to connect to a GSM modem and read incoming SMS messages locally (fully offline from the internet).
+
+> Pick the backend path that matches your environment: use the **GSM modem** approach to be fully offline (server attached to a mobile modem/phone) or use the **webhook** approach if you will accept SMS via an SMS gateway provider.
+
+---
+
+## index.html (frontend)
+
+This file is intended to be hosted on a static web server or opened locally on a phone. It builds a booking SMS body and opens the phone SMS composer using the `sms:` URI scheme so the user can send the booking directly from their device even without internet.
+
+```html
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>Offline Taxi Booking via SMS</title>
+  <style>
+    body{font-family:system-ui,Segoe UI,Roboto,Segoe,Arial;margin:0;padding:20px;background:#f7f7fb}
+    .card{max-width:720px;margin:30px auto;padding:18px;border-radius:12px;background:white;box-shadow:0 6px 18px rgba(0,0,0,0.06)}
+    label{display:block;margin-top:12px;font-weight:600}
+    input,select,textarea{width:100%;padding:10px;margin-top:6px;border:1px solid #d7dbe6;border-radius:8px}
+    .row{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+    .actions{margin-top:16px;display:flex;gap:10px}
+    button{padding:10px 14px;border-radius:8px;border:0;background:#2563eb;color:white;font-weight:700}
+    .muted{background:transparent;border:1px solid #d7dbe6;color:#333}
+    small{color:#6b7280}
+  </style>
+</head>
+<body>
+  <div class="card">
+    <h2>Book a Taxi (Offline via SMS)</h2>
+    <p>Fill details below and tap <strong>Send SMS</strong> to open your phone's messaging app. The SMS will be addressed to the local taxi service number.</p>
+
+    <label>Pickup location</label>
+    <input id="pickup" placeholder="Street / Landmark / Area" />
+
+    <label>Drop-off location</label>
+    <input id="dropoff" placeholder="Destination address" />
+
+    <div class="row">
+      <div>
+        <label>Pickup date</label>
+        <input type="date" id="date" />
+      </div>
+      <div>
+        <label>Pickup time</label>
+        <input type="time" id="time" />
+      </div>
+    </div>
+
+    <label>Phone (passenger)</label>
+    <input id="passengerPhone" placeholder="+91xxxxxxxxxx" />
+
+    <label>Notes (optional)</label>
+    <textarea id="notes" rows="3" placeholder="e.g. 2 adults, 1 luggage"></textarea>
+
+    <div class="actions">
+      <button id="sendSmsBtn">Send SMS</button>
+      <button class="muted" id="previewBtn">Preview SMS</button>
+    </div>
+
+    <p style="margin-top:12px"><small>If you are on a desktop and want to test the server-based flow, use the <em>Web fallback (online)</em> below.</small></p>
+
+    <hr />
+
+    <h3>Web fallback (online)</h3>
+    <p>If your phone is online or you are using an online gateway, you can also submit the booking to the server (if available) which will send/receive SMS via a gateway.</p>
+    <div class="actions">
+      <button id="webSubmit" class="muted">Submit to server (online)</button>
+    </div>
+
+    <pre id="previewArea" style="white-space:pre-wrap;margin-top:12px;display:none;background:#fafafa;padding:10px;border-radius:8px;border:1px solid #eee"></pre>
+  </div>
+
+<script>
+  const TAXI_NUMBER = '+911234567890'; // <- replace with local taxi service number / modem number
+
+  function buildBody(){
+    const p = document.getElementById('pickup').value.trim();
+    const d = document.getElementById('dropoff').value.trim();
+    const date = document.getElementById('date').value;
+    const time = document.getElementById('time').value;
+    const phone = document.getElementById('passengerPhone').value.trim();
+    const notes = document.getElementById('notes').value.trim();
+
+    let parts = [];
+    parts.push(`BOOK`);
+    if(p) parts.push(`P:${p}`);
+    if(d) parts.push(`D:${d}`);
+    if(date) parts.push(`DATE:${date}`);
+    if(time) parts.push(`TIME:${time}`);
+    if(phone) parts.push(`PHONE:${phone}`);
+    if(notes) parts.push(`NOTE:${notes}`);
+
+    return parts.join(' | ');
+  }
+
+  document.getElementById('sendSmsBtn').addEventListener('click', ()=>{
+    const body = encodeURIComponent(buildBody());
+    // sms: URI support differs across platforms. Use sms:number?body=... for most mobile.
+    const uri = `sms:${TAXI_NUMBER}?body=${body}`;
+    // open URI
+    window.location.href = uri;
+  });
+
+  document.getElementById('previewBtn').addEventListener('click', ()=>{
+    const area = document.getElementById('previewArea');
+    area.style.display = 'block';
+    area.textContent = buildBody();
+  });
+
+  document.getElementById('webSubmit').addEventListener('click', async ()=>{
+    const payload = {
+      taxiNumber: TAXI_NUMBER,
+      message: buildBody()
+    };
+    try{
+      const resp = await fetch('/api/book-via-sms', {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(payload)});
+      const json = await resp.json();
+      alert('Server response: ' + JSON.stringify(json));
+    }catch(e){
+      alert('Failed to contact server. This fallback requires an online server.');
+    }
+  });
+</script>
+</body>
+</html>
+```
+
+---
+
+## Backend Option A — Spring Boot webhook (online gateway)
+
+This example accepts an HTTP POST from an SMS gateway (they forward incoming SMS messages as webhooks). It parses the message text and adds a booking to an in-memory list. It also demonstrates replying with an SMS via Twilio (you can swap to your preferred provider).
+
+> **Note:** replace Twilio credentials and the webhook field names with values your provider uses (Twilio example uses `From` and `Body`).
+
+### pom.xml (important dependencies)
+
+```xml
+<!-- snippets: include spring-boot-starter-web and optionally twilio -->
+<dependencies>
+  <dependency>
+    <groupId>org.springframework.boot</groupId>
+    <artifactId>spring-boot-starter-web</artifactId>
+  </dependency>
+  <dependency>
+    <groupId>com.twilio.sdk</groupId>
+    <artifactId>twilio</artifactId>
+    <version>8.32.1</version>
+  </dependency>
+</dependencies>
+```
+
+### SmsWebhookApplication.java
+
+```java
+package com.example.smsbooking;
+
+import org.springframework.boot.SpringApplication;
+import org.springframework.boot.autoconfigure.SpringBootApplication;
+
+@SpringBootApplication
+public class SmsWebhookApplication {
+    public static void main(String[] args) {
+        SpringApplication.run(SmsWebhookApplication.class, args);
+    }
+}
+```
+
+### BookingController.java
+
+```java
+package com.example.smsbooking.controller;
+
+import org.springframework.web.bind.annotation.*;
+import java.time.LocalDateTime;
+import java.util.*;
+
+@RestController
+public class BookingController {
+
+    static class Booking { public String from; public String body; public LocalDateTime receivedAt; }
+    private final List<Booking> bookings = Collections.synchronizedList(new ArrayList<>());
+
+    // Webhook endpoint for incoming SMS
+    @PostMapping("/sms/incoming")
+    public String handleIncoming(@RequestParam Map<String,String> params){
+        String from = params.getOrDefault("From", params.getOrDefault("msisdn", "unknown"));
+        String body = params.getOrDefault("Body", params.getOrDefault("text", ""));
+        Booking b = new Booking();
+        b.from = from; b.body = body; b.receivedAt = LocalDateTime.now();
+        bookings.add(b);
+        // parse body to extract booking data or queue for dispatch to dispatch system
+
+        // Optionally reply with an SMS (example uses Twilio helper elsewhere)
+        return "OK"; // many gateways expect a 200 OK
+    }
+
+    @GetMapping("/bookings")
+    public List<Booking> list(){ return bookings; }
+}
+```
+
+### Replying to the sender (Twilio example)
+
+```java
+// somewhere in your service
+import com.twilio.Twilio;
+import com.twilio.rest.api.v2010.account.Message;
+
+public void sendReply(String to, String message){
+    Twilio.init("TWILIO_ACCOUNT_SID","TWILIO_AUTH_TOKEN");
+    Message.creator(new com.twilio.type.PhoneNumber(to),
+                    new com.twilio.type.PhoneNumber("+1TWILIO_NUMBER"),
+                    message).create();
+}
+```
+
+**How it works:** your SMS gateway provider will forward inbound SMS messages to `/sms/incoming`. The controller stores them and you can build business logic to parse messages in the `BOOK | P:...` format.
+
+---
+
+## Backend Option B — GSM modem + SMSLib (fully offline)
+
+If you want to be **completely offline** and accept SMS directly to a server-owned GSM modem or USB phone, use a Java library like **SMSLib** to connect to the modem and read incoming messages.
+
+> This example is illustrative. SMSLib needs access to a serial port (COMx or /dev/ttyUSBx) and the correct modem AT commands supported by your device.
+
+### Build
+
+Add SMSLib jar to your project (download or via maven if available). Example Maven dependency (if available):
+
+```xml
+<dependency>
+  <groupId>org.smslib</groupId>
+  <artifactId>smslib</artifactId>
+  <version>3.6.5</version>
+</dependency>
+```
+
+### GSMReceiver.java
+
+```java
+package com.example.gsmreceiver;
+
+import org.smslib.*;
+import org.smslib.modem.SerialModemGateway;
+
+public class GSMReceiver {
+    public static void main(String[] args) throws Exception{
+        String gatewayId = "modem1";
+        SerialModemGateway gateway = new SerialModemGateway(gatewayId, "/dev/ttyUSB0", 115200, "", "");
+        gateway.setInbound(true);
+        gateway.setOutbound(true);
+
+        Service.getInstance().setInboundMessageNotification(new InboundNotification());
+        Service.getInstance().addGateway(gateway);
+        Service.getInstance().startService();
+
+        System.out.println("GSM Receiver started. Press Ctrl+C to stop.");
+    }
+
+    public static class InboundNotification implements IInboundMessageNotification {
+        public void process(AGateway gateway, MessageTypes msgType, InboundMessage msg){
+            System.out.println(">>> New message from: " + msg.getOriginator());
+            System.out.println("    " + msg.getText());
+            // parse msg.getText() to create booking (BODY format used by index.html)
+            // store booking in database / file / dispatch to driver via another channel
+        }
+    }
+}
+```
+
+**Notes & Tips:**
+
+* Ensure the serial device path (`/dev/ttyUSB0` or `COM3`) matches your system.
+* SMSLib communicates with the modem via AT commands; test the modem with a terminal first.
+* Store bookings in a lightweight DB (SQLite, H2) or file for persistence.
+
+---
+
+## Booking parsing suggestion
+
+If you expect messages in the `BOOK | P:pickup | D:drop | DATE:YYYY-MM-DD | TIME:HH:MM | PHONE:+91... | NOTE:...` format, implement a small parser to split on `|` and then on `:` to extract key-values.
+
+Example parser (Java pseudocode):
+
+```java
+Map<String,String> parseBooking(String text){
+  Map<String,String> m = new HashMap<>();
+  String[] parts = text.split("\\|");
+  for(String p: parts){
+    p = p.trim();
+    if(p.contains(":")){
+      String[] kv = p.split(":",2);
+      m.put(kv[0].trim().toUpperCase(), kv[1].trim());
+    } else {
+      m.put("CMD", p.trim());
+    }
+  }
+  return m;
+}
+```
+
+---
+
+## Deployment & Testing
+
+1. If using the `sms:` frontend flow, open `index.html` on a mobile device and press **Send SMS**. Your phone's messaging app should open with the prepared message addressed to the taxi number.
+2. For the webhook backend: configure your SMS gateway (Twilio, Nexmo, etc.) to point inbound SMS to your public server `/sms/incoming` endpoint.
+3. For the GSM modem backend: attach the modem to the server, install drivers, run the `GSMReceiver` and confirm messages appear when sending SMS to the modem's SIM number.
+
+---
+
+## Security & Operational Notes
+
+* SMS is insecure and easily spoofed; validate phone numbers when possible and use secondary verification for critical bookings.
+* Use rate limits / duplicate detection to avoid accidental duplicate bookings.
+* Keep logs and persist bookings in a database for auditing.
+
+---
+
+If you'd like, I can now:
+
+* Provide a ready-to-run Spring Boot project structure (complete `pom.xml`, full code files), or
+* Produce a full runnable GSMLib example with instructions for Windows COM port or Linux `/dev/ttyUSB*` details, or
+* Generate Dockerfile / systemd service examples for running the server.
+
+Tell me which backend (webhook or GSM modem) you want me to expand into a full project and I'll add the full runnable files.
